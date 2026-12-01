@@ -18,14 +18,17 @@
  * written straight to disk when the browser supports the File System Access API
  * (Chrome / Edge), so multi-GB exports don't have to fit in memory.
  *
+ * This module has no DOM/Firebase dependencies so it can run in a Web Worker
+ * (nomination-export.worker.ts); the page side is nomination-export-client.ts.
+ * Downloads time out and retry, and network failures get a slower second pass —
+ * so a tab that Chrome suspended in the background still ends up complete.
+ *
  * Fetching Storage files requires the bucket's CORS config to allow GET from the
  * site's origin (see cors.json / scripts/set-storage-cors.mjs).
  */
-import { downloadZip } from "client-zip";
-import { getBlob, ref as storageRef } from "firebase/storage";
-import { storage } from "@/lib/firebase";
-import { AWARD_CATEGORIES, AWARD_THEME } from "@/data/awards";
-import { buildDocx, type DocBlock } from "@/lib/narrative-docx";
+import { makeZip } from "client-zip";
+import { AWARD_CATEGORIES, AWARD_THEME } from "../data/awards";
+import { buildDocx, type DocBlock } from "./narrative-docx";
 
 export type ExportFile = {
   name: string;
@@ -57,7 +60,8 @@ export type ExportNomination = {
 export type ExportProgress = {
   done: number;
   total: number;
-  phase: "fetching" | "finishing";
+  /** "retrying" = second, slower pass over files that failed with network errors. */
+  phase: "fetching" | "retrying" | "finishing";
 };
 
 export type ExportResult = {
@@ -203,14 +207,19 @@ function encodeHref(relativePath: string): string {
 
 function formatDate(ts: ExportNomination["createdAt"]): string {
   if (!ts) return "—";
-  if (typeof ts === "object" && ts.toDate) {
-    return ts.toDate().toLocaleString("en-ZA", {
+  const fmt = (d: Date) =>
+    d.toLocaleString("en-ZA", {
       day: "numeric",
       month: "long",
       year: "numeric",
       hour: "2-digit",
       minute: "2-digit",
     });
+  if (typeof ts === "object" && ts.toDate) return fmt(ts.toDate());
+  // ISO string — Firestore Timestamps are converted to strings before reaching the worker.
+  if (typeof ts === "string") {
+    const d = new Date(ts);
+    if (!Number.isNaN(d.getTime())) return fmt(d);
   }
   return String(ts);
 }
@@ -278,49 +287,89 @@ class FetchError extends Error {
   }
 }
 
-async function fetchOnce(file: ExportFile): Promise<Blob> {
+const NOT_FOUND = "File no longer exists in storage (404) — ask the nominee to resend it";
+
+/**
+ * Optional second way to get a file (the main thread passes the Firebase SDK's
+ * getBlob). Throw an error with `code: "storage/object-not-found"` for deleted files.
+ */
+export type FallbackFetch = (file: ExportFile) => Promise<Blob>;
+
+type FetchOptions = { fallback?: FallbackFetch; timeoutMs?: number };
+
+/**
+ * Query marker that makes the PWA service worker skip its Firebase Storage cache
+ * (see vite.config.ts) — caching gigabytes of attachments there made large files
+ * fail. Firebase ignores unknown query parameters.
+ */
+export const EXPORT_URL_MARKER = "salea_export";
+
+function exportUrl(url: string): string {
+  try {
+    const u = new URL(url);
+    u.searchParams.set(EXPORT_URL_MARKER, "1");
+    return u.toString();
+  } catch {
+    return url;
+  }
+}
+
+/** Per-attempt time limit: 90 s plus 1 s per 100 KB (≈100 KB/s worst case). */
+function attemptTimeout(file: ExportFile, override?: number): number {
+  return override ?? 90_000 + Math.ceil((file.size || 0) / 100_000) * 1000;
+}
+
+async function fetchOnce(file: ExportFile, opts: FetchOptions): Promise<Blob> {
   let status = 0;
   // 1) Tokenised download URL (works regardless of Storage security rules).
   if (file.url) {
+    // A download can stall forever when the tab is suspended — abort and retry it.
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), attemptTimeout(file, opts.timeoutMs));
     try {
-      const res = await fetch(file.url);
-      if (res.ok) return await res.blob();
+      const res = await fetch(exportUrl(file.url), { signal: controller.signal, cache: "no-store" });
       status = res.status;
+      if (res.ok) return await res.blob();
     } catch {
-      /* network/CORS — fall through to SDK */
+      /* network error / timeout — try the fallback, then retry */
+    } finally {
+      clearTimeout(timer);
     }
   }
-  // 2) Storage SDK using the signed-in user's credentials.
-  if (file.path) {
+  if (status === 404) throw new FetchError(NOT_FOUND, true);
+  if (status === 403) throw new FetchError("Access denied (403)", true);
+  // 2) Fallback (Firebase SDK with the signed-in user's credentials), if provided.
+  if (opts.fallback && file.path) {
     try {
-      return await getBlob(storageRef(storage, file.path));
+      return await opts.fallback(file);
     } catch (err) {
       const code = (err as { code?: string }).code ?? "";
-      if (code === "storage/object-not-found" || status === 404) {
-        throw new FetchError("File no longer exists in storage (404) — ask the nominee to resend it", true);
-      }
-      if (code === "storage/unauthorized" || status === 403) {
-        throw new FetchError("Access denied (403)", true);
-      }
-      throw new FetchError(status ? `Download failed (HTTP ${status})` : "Network error", false);
+      if (code === "storage/object-not-found") throw new FetchError(NOT_FOUND, true);
+      if (code === "storage/unauthorized") throw new FetchError("Access denied (403)", true);
     }
-  }
-  if (status === 404) {
-    throw new FetchError("File no longer exists in storage (404) — ask the nominee to resend it", true);
   }
   throw new FetchError(status ? `Download failed (HTTP ${status})` : "Network error", false);
 }
 
-/** Fetch with up to 3 attempts; missing (404) or forbidden files fail immediately. */
-async function fetchFileBlob(file: ExportFile): Promise<Blob> {
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * Fetch with retries and growing waits; deleted (404) or forbidden files fail
+ * immediately. `delays` are the waits before each retry.
+ */
+async function fetchFileBlob(
+  file: ExportFile,
+  opts: FetchOptions,
+  delays: number[] = [2_000, 5_000, 10_000],
+): Promise<Blob> {
   let lastError: unknown;
-  for (let attempt = 0; attempt < 3; attempt++) {
+  for (let attempt = 0; attempt <= delays.length; attempt++) {
     try {
-      return await fetchOnce(file);
+      return await fetchOnce(file, opts);
     } catch (err) {
       lastError = err;
       if (err instanceof FetchError && err.permanent) break;
-      await new Promise((r) => setTimeout(r, 1000 * (attempt + 1)));
+      if (attempt < delays.length) await sleep(delays[attempt]);
     }
   }
   throw lastError;
@@ -563,7 +612,7 @@ function planExport(nominations: ExportNomination[]) {
       : `${uniqueName(categoryFolderName(noms[0].categoryId, categoryName), usedCategoryFolders)}/`;
     const usedFolders = new Set<string>();
     const sorted = [...noms].sort((a, b) =>
-      (a.nomineeName || "").localeCompare(b.nomineeName || ""),
+      (a.nomineeName || "").localeCompare(b.nomineeName || "", undefined, { numeric: true, sensitivity: "base" }),
     );
     const jobs: ReportJob[] = [];
 
@@ -626,135 +675,109 @@ function planExport(nominations: ExportNomination[]) {
   return { planned, links, categories };
 }
 
-// ─── output sink ─────────────────────────────────────────────────────────────
+// ─── ZIP writer (runs in a Web Worker, or on the main thread as a fallback) ──
 
-type SaveFileHandle = {
-  createWritable: () => Promise<WritableStream<Uint8Array>>;
-  /** Chrome/Edge: deletes the file. Not available everywhere. */
-  remove?: () => Promise<void>;
-};
-
-type SaveFilePicker = (options: {
-  suggestedName?: string;
-  types?: { description: string; accept: Record<string, string[]> }[];
-}) => Promise<SaveFileHandle>;
-
-type SaveTarget = { handle: SaveFileHandle; writable: WritableStream<Uint8Array> };
-
-/**
- * Must be called synchronously from the click handler (before any await) so the
- * browser still treats the "Save as" dialog as user-initiated.
- *
- * Note: Chrome creates the chosen .zip as an EMPTY file straight away and only
- * fills it when the stream closes — opening it before then shows "invalid ZIP".
- */
-function openSaveTarget(fileName: string): Promise<SaveTarget | null> | null {
-  const picker = (window as unknown as { showSaveFilePicker?: SaveFilePicker }).showSaveFilePicker;
-  if (typeof picker !== "function") return null;
-  return picker({
-    suggestedName: fileName,
-    types: [{ description: "ZIP archive", accept: { "application/zip": [".zip"] } }],
-  }).then(
-    async (handle) => ({ handle, writable: await handle.createWritable() }),
-    (err: unknown) => {
-      if (err instanceof DOMException && err.name === "AbortError") throw err;
-      return null; // picker unavailable (e.g. iframe) → fall back to blob download
-    },
-  );
-}
-
-/** Remove the empty placeholder file left behind when an export fails. */
-async function discardSaveTarget(target: SaveTarget) {
-  try {
-    await target.writable.abort();
-  } catch {
-    /* already errored/closed */
-  }
-  try {
-    await target.handle.remove?.();
-  } catch {
-    /* not supported — leave it */
-  }
-}
-
-function triggerDownload(blob: Blob, fileName: string) {
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = fileName;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  // Revoke later — revoking immediately can cancel the download in some browsers.
-  setTimeout(() => URL.revokeObjectURL(url), 60_000);
-}
-
-// ─── main export ─────────────────────────────────────────────────────────────
-
-export async function exportNominationsZip(
+/** "SALEA 2026 - All Nominations 2026-12-01.zip" — short: Explorer's "Extract All"
+ *  uses it as the destination folder, which counts towards the 260-char path limit. */
+export function zipFileName(
   nominations: ExportNomination[],
-  options: {
-    zipLabel?: string;
-    /** Award year shown in the ZIP name, e.g. "SALEA 2026 - All Nominations …". */
-    year?: number;
-    onProgress?: (p: ExportProgress) => void;
-  } = {},
-): Promise<ExportResult> {
-  if (nominations.length === 0) throw new Error("No nominations to export.");
-
+  zipLabel?: string,
+  yearOverride?: number,
+): string {
   const categoryIds = new Set(nominations.map((n) => n.categoryId));
-  // Kept short: Explorer's "Extract All" uses the ZIP name as the destination folder,
-  // which counts towards the 260-character path limit.
   const label =
-    options.zipLabel ??
+    zipLabel ??
     (categoryIds.size === 1
       ? categoryFolderName(nominations[0].categoryId, nominations[0].categoryName)
       : "All Nominations");
   const years = new Set(nominations.map((n) => n.awardYear).filter(Boolean));
-  const year = options.year ?? (years.size === 1 ? [...years][0] : undefined);
-  const zipName = `SALEA${year ? ` ${year}` : ""} - ${shorten(label, 28)} ${new Date().toISOString().split("T")[0]}.zip`;
+  const year = yearOverride ?? (years.size === 1 ? [...years][0] : undefined);
+  return `SALEA${year ? ` ${year}` : ""} - ${shorten(label, 28)} ${new Date().toISOString().split("T")[0]}.zip`;
+}
 
-  // Ask where to save first — this must happen before any await.
-  const targetPromise = openSaveTarget(zipName);
-  let target: SaveTarget | null = null;
-  if (targetPromise) {
+export type WriteZipOptions = {
+  onProgress?: (p: ExportProgress) => void;
+  /** Second way to fetch a file (main thread: Firebase SDK getBlob). */
+  fallback?: FallbackFetch;
+  /** Testing hooks. */
+  fetchTimeoutMs?: number;
+  retryDelays?: number[];
+  finalPassDelays?: number[];
+};
+
+/**
+ * Builds the ZIP and writes it to `target` (streamed, any size) or returns it as a
+ * Blob. Resolves only once the target has been fully written and closed.
+ * On failure the target is aborted.
+ */
+export async function writeNominationsZip(
+  nominations: ExportNomination[],
+  zipName: string,
+  target: WritableStream<Uint8Array> | null,
+  opts: WriteZipOptions = {},
+): Promise<{ result: ExportResult; blob?: Blob }> {
+  const { stream, result } = createNominationsZipStream(nominations, zipName, opts);
+  let blob: Blob | undefined;
+  if (target) {
     try {
-      target = await targetPromise;
-    } catch {
-      return { zipName, nominationCount: 0, fileCount: 0, linkCount: 0, failed: [], cancelled: true };
+      // preventAbort: we abort ourselves so the caller can also delete the placeholder.
+      await stream.pipeTo(target, { preventAbort: true });
+    } catch (err) {
+      try {
+        await target.abort(err);
+      } catch {
+        /* already errored */
+      }
+      throw err;
     }
+  } else {
+    blob = await new Response(stream).blob();
   }
+  return { result: await result, blob };
+}
 
+/**
+ * The ZIP as a ReadableStream (can be transferred out of a Web Worker) plus a
+ * promise of the export summary, which settles once the last entry is produced.
+ */
+export function createNominationsZipStream(
+  nominations: ExportNomination[],
+  zipName: string,
+  opts: WriteZipOptions = {},
+): { stream: ReadableStream<Uint8Array>; result: Promise<ExportResult> } {
+  if (nominations.length === 0) throw new Error("No nominations to export.");
+  const fetchOpts: FetchOptions = { fallback: opts.fallback, timeoutMs: opts.fetchTimeoutMs };
   const { planned, links, categories } = planExport(nominations);
-  const failed: ExportResult["failed"] = [];
+  const failures = new Map<PlannedFile, { reason: string; permanent: boolean }>();
   const total = planned.length;
   let done = 0;
-  options.onProgress?.({ done, total, phase: "fetching" });
+  opts.onProgress?.({ done, total, phase: "fetching" });
 
-  async function* entries(): AsyncGenerator<ZipEntry> {
-    // Attachments, fetched FETCH_AHEAD at a time but written in order.
+  const recordFailure = (item: PlannedFile, err: unknown) => {
+    failures.set(item, {
+      reason: err instanceof Error ? err.message : "Download failed",
+      permanent: err instanceof FetchError && err.permanent,
+    });
+    item.job.missing.add(item.relPath);
+  };
+
+  async function* entriesInner(): AsyncGenerator<ZipEntry> {
+    // Pass 1 — attachments, FETCH_AHEAD at a time, written in order.
     const pending: Promise<ZipEntry | null>[] = [];
     let next = 0;
     const startNext = () => {
       if (next >= planned.length) return;
       const item = planned[next++];
       pending.push(
-        fetchFileBlob(item.file)
+        fetchFileBlob(item.file, fetchOpts, opts.retryDelays)
           .then((blob): ZipEntry => ({ name: item.zipPath, input: blob }))
           .catch((err: unknown) => {
-            failed.push({
-              nominee: item.job.nom.nomineeName,
-              category: item.job.nom.categoryName || item.job.nom.categoryId,
-              file: item.file.name,
-              url: item.file.url,
-              reason: err instanceof Error ? err.message : "Download failed",
-            });
-            item.job.missing.add(item.relPath);
+            recordFailure(item, err);
             return null;
           })
           .finally(() => {
             done++;
-            options.onProgress?.({ done, total, phase: "fetching" });
+            opts.onProgress?.({ done, total, phase: "fetching" });
           }),
       );
     };
@@ -765,11 +788,27 @@ export async function exportNominationsZip(
       if (entry) yield entry;
     }
 
+    // Pass 2 — retry network failures one at a time, slowly (e.g. the tab was
+    // suspended in the background and its downloads were cut off).
+    const retry = [...failures.entries()].filter(([, f]) => !f.permanent).map(([item]) => item);
+    for (let i = 0; i < retry.length; i++) {
+      const item = retry[i];
+      opts.onProgress?.({ done: i, total: retry.length, phase: "retrying" });
+      try {
+        const blob = await fetchFileBlob(item.file, fetchOpts, opts.finalPassDelays ?? [5_000, 15_000]);
+        failures.delete(item);
+        item.job.missing.delete(item.relPath);
+        yield { name: item.zipPath, input: blob };
+      } catch (err) {
+        recordFailure(item, err);
+      }
+    }
+
     // Web-link evidence as clickable Windows shortcuts.
     for (const link of links) yield { name: link.zipPath, input: urlShortcut(link.url) };
 
-    // Reports last, so files that failed to download are flagged in them.
-    options.onProgress?.({ done: total, total, phase: "finishing" });
+    // Reports last, so files that still failed are flagged in them.
+    opts.onProgress?.({ done: total, total, phase: "finishing" });
     for (const { prefix, jobs } of categories) {
       for (const job of jobs) {
         // One bad report must not break the whole ZIP — the HTML version still goes in.
@@ -785,7 +824,7 @@ export async function exportNominationsZip(
       yield { name: `${prefix}Summary.csv`, input: buildSummaryCsv(jobs) };
     }
 
-    if (failed.length > 0) {
+    if (failures.size > 0) {
       yield {
         name: "MISSING FILES.txt",
         input: [
@@ -793,32 +832,49 @@ export async function exportNominationsZip(
           "\"No longer exists in storage (404)\" means the file was deleted from Firebase",
           "Storage — ask the nominee to resend it. Other errors: try the download again.",
           "",
-          ...failed.map(
-            (f) => `[${f.category}] ${f.nominee} — ${f.file}\r\n    Reason: ${f.reason}\r\n    ${f.url}`,
+          ...[...failures.entries()].map(
+            ([item, f]) =>
+              `[${item.job.nom.categoryName || item.job.nom.categoryId}] ${item.job.nom.nomineeName} — ${item.file.name}\r\n    Reason: ${f.reason}\r\n    ${item.file.url}`,
           ),
         ].join("\r\n"),
       };
     }
   }
 
-  const response = downloadZip(entries());
-  if (target) {
+  const summary = (): ExportResult => {
+    const failed: ExportResult["failed"] = [...failures.entries()].map(([item, f]) => ({
+      nominee: item.job.nom.nomineeName,
+      category: item.job.nom.categoryName || item.job.nom.categoryId,
+      file: item.file.name,
+      url: item.file.url,
+      reason: f.reason,
+    }));
+    return {
+      zipName,
+      nominationCount: nominations.length,
+      fileCount: total - failed.length,
+      linkCount: links.length,
+      failed,
+    };
+  };
+
+  let settle!: { resolve: (r: ExportResult) => void; reject: (e: unknown) => void };
+  const result = new Promise<ExportResult>((resolve, reject) => (settle = { resolve, reject }));
+  result.catch(() => {}); // the consumer awaits it; don't report it as unhandled meanwhile
+
+  async function* entries(): AsyncGenerator<ZipEntry> {
+    let finished = false;
     try {
-      // preventAbort lets us clean up the placeholder file ourselves on failure.
-      await response.body!.pipeTo(target.writable, { preventAbort: true });
+      yield* entriesInner();
+      finished = true;
+      settle.resolve(summary());
     } catch (err) {
-      await discardSaveTarget(target);
+      settle.reject(err);
       throw err;
+    } finally {
+      if (!finished) settle.reject(new Error("ZIP export was cancelled"));
     }
-  } else {
-    triggerDownload(await response.blob(), zipName);
   }
 
-  return {
-    zipName,
-    nominationCount: nominations.length,
-    fileCount: total - failed.length,
-    linkCount: links.length,
-    failed,
-  };
+  return { stream: makeZip(entries()), result };
 }

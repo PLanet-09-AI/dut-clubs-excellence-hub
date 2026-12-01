@@ -20,6 +20,14 @@ export default defineConfig({
           navigateFallbackAllowlist: [/^(?!\/(api|\.netlify))/],
           runtimeCaching: [
             {
+              // Admin ZIP export downloads (marked with ?salea_export=1, see
+              // src/lib/nomination-export.ts): straight to the network. Caching
+              // gigabytes of attachments here made large files (videos) fail.
+              // Must stay ABOVE the storage CacheFirst and catch-all rules.
+              urlPattern: /^https:\/\/firebasestorage\.googleapis\.com\/.*[?&]salea_export=1/i,
+              handler: "NetworkOnly",
+            },
+            {
               urlPattern: /^https:\/\/firebasestorage\.googleapis\.com\/.*/i,
               handler: "CacheFirst",
               options: {

@@ -6,7 +6,7 @@ import {
   exportNominationsZip,
   type ExportNomination,
   type ExportProgress,
-} from "@/lib/nomination-export";
+} from "@/lib/nomination-export-client";
 
 type ZipMessage = { tone: "ok" | "warn" | "error"; title: string; text: string };
 
@@ -73,7 +73,9 @@ export function useZipExport() {
   const busyText =
     progress?.phase === "finishing"
       ? "Writing narrative reports…"
-      : progress && progress.total > 0
+      : progress?.phase === "retrying"
+        ? `Retrying ${progress.total - progress.done} file(s) that failed to download…`
+        : progress && progress.total > 0
         ? `Downloading files ${progress.done}/${progress.total}…`
         : "Preparing…";
 
@@ -89,10 +91,10 @@ export function ZipExportStatus({ zip }: { zip: ReturnType<typeof useZipExport> 
   if (!zip.busy && !zip.message) return null;
   if (typeof document === "undefined") return null; // SSR
   const pct =
-    zip.progress && zip.progress.total > 0
-      ? Math.round((zip.progress.done / zip.progress.total) * 100)
-      : zip.progress?.phase === "finishing"
-        ? 100
+    zip.progress?.phase === "finishing" || zip.progress?.phase === "retrying"
+      ? 100
+      : zip.progress && zip.progress.total > 0
+        ? Math.round((zip.progress.done / zip.progress.total) * 100)
         : 0;
 
   // Portal to <body> so no transformed/overflow-hidden ancestor can clip the fixed panel.
@@ -106,7 +108,7 @@ export function ZipExportStatus({ zip }: { zip: ReturnType<typeof useZipExport> 
         <>
           <div className="flex items-center gap-2 text-sm font-semibold">
             <Loader2 className="h-4 w-4 animate-spin text-primary" />
-            Building ZIP — keep this tab open
+            Building ZIP — you can switch tabs, just don't close this one
           </div>
           <p className="mt-1 text-xs text-muted-foreground">{zip.busyText}</p>
           <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-primary/10">
